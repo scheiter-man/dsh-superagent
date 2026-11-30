@@ -305,7 +305,6 @@ export class Runtime extends Service implements SourceHost {
     if (this.closing()) return
     if (configured) {
       this.sessions.install()
-      await this.sessions.releaseWorktreeWorkspaces()
       this.executor.install()
       if (!this.paused()) {
         await this.sessions.ensureMaster()

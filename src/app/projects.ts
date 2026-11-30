@@ -38,7 +38,7 @@ function directory(path: string) {
   if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) throw new ProjectError('Choose an existing absolute directory')
   return realpathSync(path)
 }
-export function plannedRoot(path: string): string {
+function plannedRoot(path: string): string {
   if (existsSync(path)) return directory(path)
   return join(plannedRoot(dirname(path)), basename(path))
 }

@@ -1952,25 +1952,13 @@ it('opens independent Routers, scopes local tickets and rejects cross-project re
 })
 
 
-it('restarts and attaches Git Workers to their repository when another project has no worktrees yet', async () => {
-  const unusedRepository = join(directory, 'unused-repository')
-  execFileSync('git', ['init', '-q', unusedRepository])
-  runtime.projects.save({ id: 'empty', name: 'Empty', repositoryRoot: unusedRepository, worktreeRoot: '',
-    prepareMode: 'git', prepare: '', desks: ['dev'], archived: false }, 0, false)
-  const unusedWorktreeRoot = runtime.projects.worktreeRoot('empty')
+it('creates a Git Worker in its worktree without registering a new Workspace', async () => {
   const repositoryRoot = join(directory, 'repository')
   execFileSync('git', ['init', '-q', repositoryRoot])
   execFileSync('git', ['-C', repositoryRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline'])
   runtime.projects.save({ id: 'eyetrack', name: 'EyeTrack', repositoryRoot, worktreeRoot: join(directory, 'isolated'),
     prepareMode: 'git', prepare: '', desks: ['infra'], archived: false }, 0, true)
-  expect(existsSync(unusedWorktreeRoot)).toBe(false)
-  Object.assign(services.workspaceRegistry as object, { list: () => [], delete: vi.fn() })
-  const next = await restart()
-  await next.ready
-  expect(runtime.health.runtime?.state).toBe('ready')
-  const attached: { id: string; cwd: string }[] = []
   const register = vi.spyOn(services.workspaceRegistry as { create: (cwd: string) => Promise<unknown> }, 'create')
-    .mockImplementation(async (registered: string) => ({ id: registered, path: registered, attachSession: async (sessionId: string) => { attached.push({ id: sessionId, cwd: registered }) } }))
   const spawn = subprocess.spawn.getMockImplementation()!
   subprocess.spawn.mockImplementation((spec: Parameters<typeof spawn>[0] & { cwd?: string }) => {
     const git = spec.argv.indexOf('git')
@@ -1990,8 +1978,6 @@ it('restarts and attaches Git Workers to their repository when another project h
   expect(cwd).toContain(`${directory}/isolated/git-worker-`)
   expect(controller.create).toHaveBeenCalledWith({ sessionId, cwd, agentPreset: 'dsh-superagent-worker' })
   expect(register).not.toHaveBeenCalledWith(cwd)
-  expect(attached).toEqual([{ id: sessionId, cwd: realpathSync(repositoryRoot) }])
-  expect(existsSync(unusedWorktreeRoot)).toBe(false)
   expect((await api('GET', 'sidebar')).body).toMatchObject({ sessions: { [sessionId]: { projectId: 'eyetrack', gitWorktree: true } } })
 })
 
