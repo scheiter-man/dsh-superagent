@@ -60,7 +60,7 @@ export function apply(ctx: ClientContext): void {
   }
   ctx.inject(['layout'], child => {
     if (child.get('workspaces')) {
-      child.inject(['workspaces'], scope => scope.effect(() => mountSidebarSections({ store: sidebar, bridge, openRouter, openSession, t, workspaces: scope.workspaces.list })))
+      child.inject(['workspaces'], scope => scope.effect(() => mountSidebarSections({ store: sidebar, bridge, openRouter, openSession, t, workspaces: scope.workspaces.list, sessions: ctx.sessions.list })))
     } else child.effect(() => mountSidebarSections({ store: sidebar, bridge, openRouter, openSession, t }))
   })
   ctx.inject(['contextMenus', 'layout'], child => {

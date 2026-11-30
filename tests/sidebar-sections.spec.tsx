@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { expect, it, vi } from 'vitest'
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceSource } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SidebarView } from '../src/app/sidebar.ts'
 import { mountSidebarSections } from '../src/client/sidebar-sections.tsx'
@@ -79,4 +80,41 @@ it('adds projects and exact Workspace badges, preserves search and purges all ow
   expect(node('[data-sa-projects-host], [data-sa-workspaces-toggle], .sa-ws-mark, .sa-ws-collapsed')).toBeNull()
   expect(subscriptions.size + workspaceSubscriptions.size).toBe(0)
   expect(node('.fixture_rowActions button').textContent).toBe('Original')
+})
+
+it('lists only accessible Git Worker Sessions under the registered repository Workspace', async () => {
+  document.body.innerHTML = `<div data-sidebar-scrollport><div><div data-sidebar-workspace-header></div><div data-sidebar-list-area><div>${row('repo')}<div data-row-key="session:regular">Regular Session</div></div><div>${row('')}<div data-row-key="session:worker-live">Loose Worker</div></div></div></div></div>`
+  document.querySelector('[data-row-key="workspace:repo"]')!.setAttribute('aria-expanded', 'true')
+  const project = { id: 'eyetrack', name: 'EyeTrack', masterId: 'router', repositoryRoot: '/project/eyetrack_research', worktreeRoot: '/worktrees', desks: ['infra'], active: 2, running: 1, waiting: 0, failed: 0, archived: false, routerWorkspace: null }
+  const worker = { kind: 'worker', projectId: 'eyetrack', projectName: 'EyeTrack', ticketId: 'live', ticketTitle: 'Worker Session', desk: 'infra', status: 'running', branch: 'task/live', gitWorktree: true } as const
+  const snapshot: SidebarView = { projects: [project], totals: { open: 2, running: 1, waiting: 0, failed: 0 }, sessions: {
+    'worker-live': worker, 'worker-ended': { ...worker, status: 'done', ticketTitle: 'Completed Worker' },
+    'worker-unavailable': { ...worker, ticketTitle: 'Unavailable Worker' },
+  } }
+  const noop = () => () => {}
+  let onWorkspaceChange = () => {}
+  const store = { subscribe: noop, getSnapshot: () => snapshot } as unknown as SidebarStore
+  const workspaces = { subscribe: (listener: () => void) => { onWorkspaceChange = listener; return () => {} }, getSnapshot: () => ({ items, archivedSessionIds }) } as unknown as WorkspaceSource
+  const items = [{ workspaceId: 'repo', path: project.repositoryRoot, sessionIds: ['regular'] }]
+  let archivedSessionIds: string[] = []
+  const sessions = { subscribe: noop, getSnapshot: () => ({ byId: { 'worker-live': {}, 'worker-ended': {} } }) } as unknown as ISessions['list']
+  const openSession = vi.fn(async () => true)
+  const dispose = mountSidebarSections({ store, workspaces, sessions, bridge: panelBridge(vi.fn()), openRouter: async () => {}, openSession, t })
+  const node = (selector: string) => document.querySelector<HTMLElement>(selector)!
+  try {
+    await settle()
+    const group = node('[data-row-key="workspace:repo"] + .sa-workspace-workers')
+    expect(group.textContent).toContain('Worker Session')
+    expect(group.textContent).toContain('Completed Worker')
+    expect(group.textContent).not.toContain('Unavailable Worker')
+    expect(node('[data-row-key="session:regular"]').classList.contains('sa-projected-worker')).toBe(false)
+    expect(node('[data-row-key="session:worker-live"]').classList.contains('sa-projected-worker')).toBe(true)
+    await act(async () => { group.querySelector('button')!.click() })
+    expect(openSession).toHaveBeenCalledWith('worker-live', expect.any(AbortSignal))
+    archivedSessionIds = ['worker-live']; onWorkspaceChange()
+    await settle()
+    expect(group.textContent).not.toContain('Worker Session')
+    expect(node('[data-row-key="session:worker-live"]').classList.contains('sa-projected-worker')).toBe(false)
+  } finally { await act(async () => { dispose() }) }
+  expect(node('.sa-workspace-workers,.sa-projected-worker')).toBeNull()
 })

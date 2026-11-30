@@ -165,7 +165,7 @@ beforeEach(async () => {
   restricts = new Map()
   deliveries = vi.fn()
   controller = {
-    create: vi.fn(async ({ sessionId, agentPreset, workspaceId }) => {
+    create: vi.fn(async ({ sessionId, agentPreset, workspaceId, cwd }) => {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       const preset = {}
@@ -208,7 +208,7 @@ beforeEach(async () => {
       })
       agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(),
         model: { select: (data: unknown) => { modelEvents.push({ type: 'model/selection', data }) } },
-        session: { id: sessionId, header: { agentPreset, cwd: workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+        session: { id: sessionId, header: { agentPreset, cwd: cwd ?? workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -1951,6 +1951,35 @@ it('opens independent Routers, scopes local tickets and rejects cross-project re
   await expect(runTool(beta, 'orchestrator_read', { resource: `ticket/${id}`, offset: 0, limit: 20 })).rejects.toThrow('Unknown')
 })
 
+
+it('creates a Git Worker in its worktree without registering a new Workspace', async () => {
+  const repositoryRoot = join(directory, 'repository')
+  execFileSync('git', ['init', '-q', repositoryRoot])
+  execFileSync('git', ['-C', repositoryRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline'])
+  runtime.projects.save({ id: 'eyetrack', name: 'EyeTrack', repositoryRoot, worktreeRoot: join(directory, 'isolated'),
+    prepareMode: 'git', prepare: '', desks: ['infra'], archived: false }, 0, true)
+  const register = vi.spyOn(services.workspaceRegistry as { create: (cwd: string) => Promise<unknown> }, 'create')
+  const spawn = subprocess.spawn.getMockImplementation()!
+  subprocess.spawn.mockImplementation((spec: Parameters<typeof spawn>[0] & { cwd?: string }) => {
+    const git = spec.argv.indexOf('git')
+    const args = spec.argv.slice(git + 1)
+    if (git === -1 || !['-C', 'symbolic-ref', 'rev-parse'].includes(args[0]!)) return spawn(spec)
+    const text = execFileSync('git', args, { cwd: spec.cwd, encoding: 'utf8' })
+    const reader = (value: string) => ({ readFrom: () => ({ text: value, nextOffset: value.length, lossy: false }) })
+    return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: reader(text), stderr: reader('') } }
+  })
+  const receipt = await api('POST', 'local/submit', { request_id: 'workspace-grouping', desk: 'infra', title: 'Git worker',
+    text: 'Synthetic ticket', workspace_name: 'git-worker' })
+  expect(receipt.status).toBe(200)
+  const id = (receipt.body as { ticket_id: string }).ticket_id
+  const sessionId = `worker-${id}`
+  await vi.waitFor(() => expect(agents.get(sessionId)?.inbox.nextTurn).toHaveLength(1))
+  const cwd = runtime.store.tickets.get(id)!.execution!.directory
+  expect(cwd).toContain(`${directory}/isolated/git-worker-`)
+  expect(controller.create).toHaveBeenCalledWith({ sessionId, cwd, agentPreset: 'dsh-superagent-worker' })
+  expect(register).not.toHaveBeenCalledWith(cwd)
+  expect((await api('GET', 'sidebar')).body).toMatchObject({ sessions: { [sessionId]: { projectId: 'eyetrack', gitWorktree: true } } })
+})
 
 it('seeds each new Worker with its project tier before delivering the assignment', async () => {
   const fallback = { provider: 'default-provider', model: 'default-worker' }

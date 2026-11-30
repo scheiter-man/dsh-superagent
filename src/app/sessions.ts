@@ -154,9 +154,13 @@ export class Sessions {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      const ticketId = role === 'worker' ? ticketOfSession(id) : undefined
+      const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
+      // The frozen Git plan owns the execution cwd. The sidebar groups these sessions by ticket project.
+      const location = ticket?.execution?.plan?.mode === 'git'
+        ? { cwd }
+        : { workspaceId: (await ctx.workspaceRegistry.create(cwd)).id }
+      await ctx.sessionController.create({ sessionId: id as SessionId, ...location,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }

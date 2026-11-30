@@ -16,6 +16,8 @@ In DSH 0.2.2-rc.5, enable the bundle in the Desktop Profile and register each re
 
 The Superagent Projects section lists every active project, including Routers with blank Sessions. The native Workspaces list can be collapsed independently and opens while searching. Repository and worktree badges follow the Workspace catalog by ID.
 
+For a Git Ticket, Superagent creates the Worker Session with the worktree as its `cwd` and leaves the Workspace registry alone. DSH rc.5 checks native membership against the Session's `cwd`, so Superagent lists the Worker under the repository Workspace in the sidebar using the Ticket's project ID. A Worker keeps its original Session ID and log when it appears there. After an upgrade, submit a Git Ticket and check the Worker `cwd`, the repository group in the sidebar, and the absence of a new Workspace entry for its worktree.
+
 Use the native Workspace menu to open the project Router, board or Ticket composer. Session rows open the matching board or Ticket and surface state in their badges and hover cards. The panel icon shows a dot for waiting or running work. `GET /api/dsh-superagent/sidebar` provides the read-only project/Session index using the same DSH admission or operator Bearer authentication as the panel.
 
 From an existing checkout, run `sa submit --desk dev --title "Review the change" --file request.md`. Intake identifies the registered project from the Git checkout, including linked worktrees. Use `--project <id>` to choose one explicitly. The local service CLI discovers the endpoint from the current Profile state, or from `--state-dir` when the storage is relocated.
