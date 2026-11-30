@@ -318,8 +318,13 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+export const TICKET_DIFFICULTIES = ['easy', 'medium', 'hard'] as const
+export type TicketDifficulty = typeof TICKET_DIFFICULTIES[number]
+
 export interface Execution {
   name: string; directory: string; assignment: string
+  /** Worker model pinned when a project with model tiers accepts this ticket. */
+  model?: { difficulty: TicketDifficulty; provider: string; model: string; reasoningEffort?: string }
   plan?: { projectId: string; root: string; mode: 'git' | 'shell'; prepare: string; repository: string; identity: string; baseline?: string; branch?: string }
 }
 

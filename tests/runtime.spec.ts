@@ -197,7 +197,9 @@ beforeEach(async () => {
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset, cwd: workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(),
+        model: { select: (data: unknown) => { modelEvents.push({ type: 'model/selection', data }) } },
+        session: { id: sessionId, header: { agentPreset, cwd: workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -1907,6 +1909,49 @@ it('opens independent Routers, scopes local tickets and rejects cross-project re
   await expect(runTool(beta, 'orchestrator_read', { resource: `ticket/${id}`, offset: 0, limit: 20 })).rejects.toThrow('Unknown')
 })
 
+
+it('seeds each new Worker with its project tier before delivering the assignment', async () => {
+  const fallback = { provider: 'default-provider', model: 'default-worker' }
+  const router = { provider: 'default-provider', model: 'router' }
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: router }, executor: { ...settings.executor, model: fallback, maxWorkers: 8 } })
+  const project = (id: string) => ({ id, name: id, repositoryRoot: '', worktreeRoot: '', prepareMode: 'shell', prepare: '', desks: ['dev'], archived: false })
+  const workerModels = {
+    easy: { provider: 'proxy', model: 'flash' }, medium: { provider: 'proxy', model: 'standard' }, hard: { provider: 'proxy', model: 'advanced' },
+  }
+  expect((await api('PUT', 'projects/alpha', { project: project('alpha'), revision: 0 })).status).toBe(200)
+  expect((await api('PUT', 'projects/beta', { project: project('beta'), revision: 0 })).status).toBe(200)
+  const submit = async (project_id: string, name: string, difficulty?: string) => {
+    const request = { request_id: `tier-test-${name}`, project_id, desk: 'dev', title: name, text: 'Synthetic request', workspace_name: name, difficulty }
+    const reply = await api('POST', 'local/submit', request)
+    expect(reply.status).toBe(200)
+    await runtime.idle()
+    return { request, id: (reply.body as { ticket_id: string }).ticket_id }
+  }
+  const selection = async (sessionId: string) => {
+    const agent = agents.get(sessionId) as unknown as { session: { snapshotEvents(): { type: string; data: unknown }[] } }
+    return agent.session.snapshotEvents().filter(event => event.type === 'model/selection')
+  }
+  const older = await submit('alpha', 'older')
+  expect((await api('PUT', 'projects/alpha', { project: { ...project('alpha'), workerModels }, revision: 1 })).status).toBe(200)
+  expect((await api('PUT', 'projects/alpha', { project: project('alpha'), revision: 2 })).body).toMatchObject({ workerModels })
+  for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+    const { id, request } = await submit('alpha', `ticket-${difficulty}`, difficulty)
+    expect(runtime.store.tickets.get(id)?.execution?.model).toEqual({ difficulty, ...workerModels[difficulty] })
+    expect(await selection(`worker-${id}`)).toEqual([{ type: 'model/selection', data: workerModels[difficulty] }])
+    expect(agents.get(`worker-${id}`)?.inbox.nextTurn).toHaveLength(1)
+    expect((await api('POST', 'local/submit', { ...request, difficulty: undefined })).status).toBe(409)
+  }
+  const ungraded = await submit('alpha', 'ungraded')
+  expect(await selection(`worker-${ungraded.id}`)).toEqual([{ type: 'model/selection', data: workerModels.medium }])
+  const other = await submit('beta', 'other-project', 'hard')
+  expect(runtime.store.tickets.get(other.id)?.execution?.model).toBeUndefined()
+  expect(await selection(`worker-${other.id}`)).toEqual([{ type: 'model/selection', data: fallback }])
+  expect(await selection(`worker-${older.id}`)).toEqual([{ type: 'model/selection', data: fallback }])
+  const opened = await api('POST', 'projects/alpha/router')
+  expect(await selection((opened.body as { masterId: string }).masterId)).toEqual([{ type: 'model/selection', data: router }])
+  expect(controller.selectModel).not.toHaveBeenCalled()
+})
 
 it.each(['empty', 'history', 'inbox', 'running', 'missing'] as const)('anchors a project Router with %s legacy state', async state => {
   const id = 'alpha', repositoryRoot = join(directory, 'repository')

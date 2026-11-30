@@ -238,8 +238,12 @@ export class DshExecutor implements Executor {
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
     const execution = ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir)
     const projects = this.host.projects
-    const plan = projects?.plan(projects.scope(ticket), ticket.id, execution.name)
-    return { ...ticket, execution: plan ? { ...execution, directory: join(plan.root, execution.name), plan } : execution }
+    const project = projects?.get(projects.scope(ticket))
+    const plan = project && projects?.plan(project.id, ticket.id, execution.name)
+    const difficulty = outcome.difficulty ?? 'medium'
+    const model = project?.workerModels?.[difficulty]
+    return { ...ticket, execution: { ...execution, ...(plan ? { directory: join(plan.root, execution.name), plan } : {}),
+      ...(model ? { model: { difficulty, ...model } } : {}) } }
   }
   private async workspaceIdentity(directory: string): Promise<string | undefined> {
     const entry = await lstat(directory, { bigint: true }).catch((error: NodeJS.ErrnoException) => {

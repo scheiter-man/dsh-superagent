@@ -164,7 +164,8 @@ export class Sessions {
       throw new Error('The worker Session belongs to a different workspace')
     }
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    const model = role === 'orchestrator' ? settings.eval.model : this.ticketOf(result.agent)?.execution?.model ?? settings.executor.model
+    await initializeRoleModel(ctx, result.agent, model)
     await this.decorate(result.agent)
     this.applyRolePermission(result.agent, role)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })

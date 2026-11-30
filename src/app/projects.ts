@@ -3,17 +3,24 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { z } from 'zod'
 import { family, record, KV } from '../kv.ts'
-import { key, type Ticket, type Trigger } from '../core/index.ts'
+import { key, TICKET_DIFFICULTIES, type Ticket, type Trigger } from '../core/index.ts'
+import { RoleModelSchema } from '../policy.ts'
 import type { Store } from './store.ts'
+
+export const TicketDifficultySchema = z.enum(TICKET_DIFFICULTIES)
+  .describe('Classify the accepted task: easy for a clear bounded task, medium for routine investigation or implementation, hard for complex reasoning or substantial integration. Applies to the new worker when the project has model tiers.')
+const WorkerModelsSchema = z.record(TicketDifficultySchema, RoleModelSchema)
 
 export const ProjectId = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/).refine(id => id !== 'all')
 const absolute = z.string().refine(value => !value || isAbsolute(value))
 const Desk = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/)
 export const ProjectInput = z.object({ id: ProjectId, name: z.string().trim().min(1).max(100), repositoryRoot: absolute,
   worktreeRoot: absolute, prepareMode: z.enum(['git', 'shell']), prepare: z.string().max(12000),
-  desks: z.array(Desk).min(1).max(30), archived: z.boolean().default(false) }).strict()
+  desks: z.array(Desk).min(1).max(30), archived: z.boolean().default(false), workerModels: WorkerModelsSchema.nullish() }).strict()
 export type ProjectInput = z.infer<typeof ProjectInput>
-export type Project = ProjectInput & { repositoryIdentity?: string; revision: number }
+export type Project = Omit<ProjectInput, 'workerModels'> & {
+  workerModels?: z.infer<typeof WorkerModelsSchema>; repositoryIdentity?: string; revision: number
+}
 export const LEGACY_PROJECT = 'default'
 const DESKS = ['dev', 'review', 'ops']
 const projects = family<Project>('project-config:')
@@ -68,7 +75,10 @@ export class Projects {
       identity = repositoryIdentity(value.repositoryRoot)
       if (this.list().some(project => project.id !== value.id && !project.archived && project.repositoryIdentity === identity)) throw new ProjectError('The Git repository is already registered', 409)
     } else if (value.prepareMode === 'git') throw new ProjectError('Git worktree mode requires a source repository')
-    const project = { ...value, desks: [...new Set(value.desks)], ...(identity ? { repositoryIdentity: identity } : {}), revision: revision + 1 }
+    const { workerModels, ...fields } = value
+    const models = workerModels === undefined ? current?.workerModels : workerModels
+    const project = { ...fields, desks: [...new Set(value.desks)], ...(identity ? { repositoryIdentity: identity } : {}),
+      ...(models ? { workerModels: models } : {}), revision: revision + 1 }
     this.store.atomic(() => {
       this.store.set(projects(value.id), project)
       if (adoptLegacy) {
