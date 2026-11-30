@@ -44,6 +44,7 @@ export interface SessionsHost {
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
+  readonly openVikingProjects?: readonly string[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
 }
@@ -73,6 +74,7 @@ declare module '@deepseek-ai/cordis' {
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 const ROUTER_TOOLS = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+const OPENVIKING_TOOLS = ['find', 'search', 'read', 'rule_search'].map(name => `mcp__openviking__${name}`)
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -152,9 +154,13 @@ export class Sessions {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      const ticketId = role === 'worker' ? ticketOfSession(id) : undefined
+      const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
+      // The frozen Git plan owns the execution cwd. The sidebar groups these sessions by ticket project.
+      const location = ticket?.execution?.plan?.mode === 'git'
+        ? { cwd }
+        : { workspaceId: (await ctx.workspaceRegistry.create(cwd)).id }
+      await ctx.sessionController.create({ sessionId: id as SessionId, ...location,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
@@ -164,7 +170,8 @@ export class Sessions {
       throw new Error('The worker Session belongs to a different workspace')
     }
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    const model = role === 'orchestrator' ? settings.eval.model : this.ticketOf(result.agent)?.execution?.model ?? settings.executor.model
+    await initializeRoleModel(ctx, result.agent, model)
     await this.decorate(result.agent)
     this.applyRolePermission(result.agent, role)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -405,7 +412,8 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.host.closing() || this.bindings.has(agent)) return
     const host = this.host
-    const master = this.routerProject(agent.id) !== undefined
+    const routerProject = this.routerProject(agent.id)
+    const master = routerProject !== undefined
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
@@ -413,12 +421,11 @@ export class Sessions {
     this.bindings.set(agent, binding)
     const tools = host.tools(agent, ticket)
     if (master) {
-      const parent = scopeParentOf(agent)
-      const allow = ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-      const allowed = new Set([...allow, ...tools.map(tool => tool.name)])
+      const restriction = this.restrictTools(agent, ROUTER_TOOLS, routerProject)
+      const local = new Set(tools.map(tool => tool.name))
       binding.disposers.push(
-        agent.ctx.tools.restrict({ allow }),
-        agent.ctx.tools.guard(execution => allowed.has(execution.name)
+        restriction.dispose,
+        agent.ctx.tools.guard(execution => (local.has(execution.name) || restriction.allows(execution.name))
           ? noWait(execution, () => this.routed(agent))
           : 'The router only has read, shell/job inspection, skill and Superagent routing tools'),
       )
@@ -448,17 +455,34 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of tools) register(tool.name, tool.description, tool.schema, tool.execute)
   }
+  /** Restrict to available inherited tools. The OpenViking bridge can publish tools after a Session opens. */
+  private restrictTools(agent: Agent, base: readonly string[], project: string) {
+    const openViking = this.host.openVikingProjects?.includes(project)
+    const names = openViking ? [...base, ...OPENVIKING_TOOLS] : base
+    const parent = scopeParentOf(agent)
+    let allowed: string[] | undefined
+    let release: (() => void) | undefined
+    const refresh = () => {
+      const next = names.filter(name => agent.ctx.tools.get(name, parent))
+      if (allowed?.length === next.length && allowed.every((name, i) => name === next[i])) return
+      // Updating a restriction itself emits tools/change. Record the new list first.
+      allowed = next
+      const previous = release
+      release = agent.ctx.tools.restrict({ allow: next })
+      previous?.()
+    }
+    refresh()
+    const unsubscribe = openViking ? this.ctx.on('tools/change', refresh) : undefined
+    return { allows: (name: string) => allowed?.includes(name), dispose: () => { unsubscribe?.(); release?.() } }
+  }
   /**
-   * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
-   * ended. A failed or blocked worker keeps its tools, so a person may continue it in its Session; only automated input waits
-   * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
-   * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
+   * A worker's tools remain available on a failed or blocked ticket so a person can continue it. Ended tickets cannot run tools.
    */
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const project = this.host.projects?.scope(store.tickets.get(ticketId)) ?? this.legacyId
+    const restriction = this.restrictTools(agent, WORK_TOOLS, project)
+    return [restriction.dispose, agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     })]

@@ -297,7 +297,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET sidebar': { answer: () => ({ totals: { open: 0, running: 0, waiting: 0, failed: 0 }, projects: [], sessions: {} }) },
   'GET state': { answer: stateView },
   'GET projects': { answer: () => server.projects ?? { defaultId: '', items: [], workspaces: [] } },
-  'PUT projects/:id': { body: true, answer: ({ body }) => ({ ...body.project, revision: 1 }) },
+  'PUT projects/:id': { body: true, answer: ({ body }) => ({ ...body.project, workerModels: body.project.workerModels ?? undefined, revision: 1 }) },
   'POST projects/:id/router': { answer: ({ params }) => ({ masterId: server.projects?.items.find(item => item.id === params.id)?.masterId ?? 'master' }) },
   'GET health': { answer: () => ({ ok: true, instanceId: 'instance', pid: 1, paused: server.settings.paused, startupHold: false }) },
   'POST resume': { answer: () => { server.settings.paused = false; server.startupHoldCount = 0; return { paused: false, startupHold: false } } },

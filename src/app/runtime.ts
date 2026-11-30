@@ -138,7 +138,7 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions: Sessions = this.sessions = new Sessions({ context: ctx, store, prompts, projects, promptsOf, effects, health: board.claim('models'), masterId,
         masterCwd: machine.stateDir, lifetime: this.lifetime, paused: () => this.paused(), startupHeld: () => this.startupHold,
-        closing: () => this.closing(), environment,
+        closing: () => this.closing(), environment, openVikingProjects: machine.openVikingProjects,
         tools: (agent, ticket) => {
           const owner = () => ticket ? projects.scope(this.store.tickets.get(ticket.id) ?? ticket) : sessions.routerProject(agent.id) ?? projects.legacyId
           const scoped = { ...this.toolHost, sessions: { status: () => sessions.status(owner()), notify: (name: string, value: Record<string, unknown>, summary: string) => sessions.notify(name, value, summary, owner()), delivery: (name: string) => sessions.delivery(name, owner()), modelRetry: (sessionId?: string) => sessions.modelRetry(sessionId), relay: (requestId: string, text: string) => sessions.relay(requestId, text, owner()) }, resources: { ...resources, get masterId() { return sessions.masterIdOf(owner()) }, get prompts() { return promptsOf(owner()) }, project: { get id() { return owner() }, registry: projects } } }

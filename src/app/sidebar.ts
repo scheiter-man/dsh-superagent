@@ -5,7 +5,7 @@ import type { HttpHost } from './http.ts'
 export type SidebarStatus = 'running' | 'waiting' | 'failed' | 'done' | 'queued' | 'idle'
 export type SidebarSession =
   | { kind: 'router'; projectId: string; projectName: string; active: number; running: number; waiting: number; desks: string[] }
-  | { kind: 'worker'; projectId: string; projectName: string; ticketId: string; ticketTitle: string; desk: string; status: SidebarStatus; branch: string }
+  | { kind: 'worker'; projectId: string; projectName: string; ticketId: string; ticketTitle: string; desk: string; status: SidebarStatus; branch: string; gitWorktree?: boolean }
 
 /** Projects the existing ticket and session ownership records without opening sessions. */
 export function sidebarView(host: HttpHost) {
@@ -31,7 +31,7 @@ export function sidebarView(host: HttpHost) {
     sessions[workerSessionId(ticket.id)] = { kind: 'worker', projectId: project.id, projectName: project.name,
       ticketId: ticket.id, ticketTitle: ticket.title, desk: ticket.desk || (typeof ticket.mandate.basis.scope?.desk === 'string' ? ticket.mandate.basis.scope.desk : ''),
       status: ticket.ended ? 'done' : failed ? 'failed' : waiting ? 'waiting' : running ? 'running' : step.stage === 'working' ? 'queued' : 'idle',
-      branch: ticket.execution?.plan?.branch ?? '' }
+      branch: ticket.execution?.plan?.branch ?? '', gitWorktree: ticket.execution?.plan?.mode === 'git' }
   }
   for (const project of projects) if (!project.archived) sessions[project.masterId] = { kind: 'router', projectId: project.id, projectName: project.name,
     active: project.active, running: project.running, waiting: project.waiting, desks: project.desks }

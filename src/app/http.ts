@@ -13,6 +13,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import { resolveRoleModel } from './role-models.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -176,7 +177,7 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
-function routes(runtime: HttpHost): Routes {
+function routes(ctx: Context, runtime: HttpHost): Routes {
   const { store } = runtime
   const projects = runtime.projects ?? new Projects(store, runtime.machine.stateDir)
   const promptScope = (id?: string): HttpHost => {
@@ -204,6 +205,10 @@ function routes(runtime: HttpHost): Routes {
     'PUT projects/:id': async ({ params, body }) => {
       const { project, revision, makeDefault, adoptLegacy } = z.object({ project: ProjectInput, revision: count, makeDefault: z.boolean().optional(), adoptLegacy: z.boolean().optional() }).parse(await body())
       if (project.id !== params.id) throw new RouteError(400, 'Project ID does not match the route')
+      if (project.workerModels) {
+        try { await Promise.all(Object.values(project.workerModels).map(model => resolveRoleModel(ctx, model))) }
+        catch (error) { throw new ProjectError(`Worker model unavailable: ${error instanceof Error ? error.message : String(error)}`) }
+      }
       return projects.save(project, revision, makeDefault ?? false, adoptLegacy ?? false)
     },
     'POST projects/:id/router': async ({ params }) => {
@@ -286,7 +291,7 @@ function match(table: Routes, method: string, segments: string[]) {
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => Promise<void> {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  const table = routes(runtime)
+  const table = routes(ctx, runtime)
   const active = new Map<IncomingMessage, Promise<void>>()
   const ensureOpen = () => { if (runtime.closing?.()) throw new RouteError(503, 'Superagent is stopping') }
   const connection = () => ctx.get?.('connection') as { requestRejection?(request: IncomingMessage): number | undefined } | undefined

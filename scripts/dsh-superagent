@@ -417,6 +417,8 @@ def main():
     parser.add_argument('--desk', help='Desk label for a local submission.')
     parser.add_argument('--title', help='Explicit deliverable title for a local submission.')
     parser.add_argument('--workspace-name', help='Short English worktree name for a local submission.')
+    parser.add_argument('--difficulty', choices=['easy', 'medium', 'hard'],
+                        help='Worker model tier when the project has model tiers (defaults to medium).')
     parser.add_argument('--file', help='UTF-8 submission body file, or - for stdin.')
     parser.add_argument('--state-dir', help='Superagent state directory for discovery or SQLite backup.')
     parser.add_argument('--output', help='New file for backup or init-token.')
@@ -450,8 +452,12 @@ def main():
                 text = file.read(60_001)
         if len(text) > 60_000:
             raise RuntimeError('The request body exceeds 60,000 characters.')
-        return manage(args, 'local/submit', {'request_id': args.request_id, 'desk': args.desk,
-                      'title': args.title, 'workspace_name': args.workspace_name, 'text': text, **({'project_id': args.project} if args.project else {'cwd': os.getcwd()})})
+        submission = {'request_id': args.request_id, 'desk': args.desk, 'title': args.title,
+                      'workspace_name': args.workspace_name, 'text': text,
+                      **({'project_id': args.project} if args.project else {'cwd': os.getcwd()})}
+        if args.difficulty:
+            submission['difficulty'] = args.difficulty
+        return manage(args, 'local/submit', submission)
     with (control(args.profile) / 'operation.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

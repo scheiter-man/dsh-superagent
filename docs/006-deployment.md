@@ -16,6 +16,8 @@ In DSH 0.2.2-rc.5, enable the bundle in the Desktop Profile and register each re
 
 The Superagent Projects section lists every active project, including Routers with blank Sessions. The native Workspaces list can be collapsed independently and opens while searching. Repository and worktree badges follow the Workspace catalog by ID.
 
+For a Git Ticket, Superagent creates the Worker Session with the worktree as its `cwd` and leaves the Workspace registry alone. DSH rc.5 checks native membership against the Session's `cwd`, so Superagent lists the Worker under the repository Workspace in the sidebar using the Ticket's project ID. A Worker keeps its original Session ID and log when it appears there. After an upgrade, submit a Git Ticket and check the Worker `cwd`, the repository group in the sidebar, and the absence of a new Workspace entry for its worktree.
+
 Use the native Workspace menu to open the project Router, board or Ticket composer. Session rows open the matching board or Ticket and surface state in their badges and hover cards. The panel icon shows a dot for waiting or running work. `GET /api/dsh-superagent/sidebar` provides the read-only project/Session index using the same DSH admission or operator Bearer authentication as the panel.
 
 From an existing checkout, run `sa submit --desk dev --title "Review the change" --file request.md`. Intake identifies the registered project from the Git checkout, including linked worktrees. Use `--project <id>` to choose one explicitly. The local service CLI discovers the endpoint from the current Profile state, or from `--state-dir` when the storage is relocated.
@@ -218,12 +220,15 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
-| `POST local/submit` with `{"request_id", "desk", "title", "workspace_name", "text"}` | Accepts one explicit local request and returns its request, Desk, ticket and trigger IDs plus `duplicate` |
+| `POST local/submit` with `{"request_id", "desk", "title", "workspace_name", "text"}` and optional `difficulty` | Accepts one explicit local request and returns its request, Desk, ticket and trigger IDs plus `duplicate` |
+| `PUT projects/<id>` with `{"project": …, "revision": n}` | Saves the project. An optional `project.workerModels` maps `easy`, `medium` and `hard` to `{provider, model, reasoningEffort?}`. Omit the field to keep the mapping, or send `null` to clear it. |
 | `POST executor/pause` with `{"paused": true}` or `false` | Pauses or resumes processing: `paused` |
 | `POST setup/check` | Runs setup again by restarting dsh-superagent: `restarting: true`. Refused when setup has nothing to fix |
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
+
+When a project has `workerModels`, use `submit --difficulty easy|medium|hard` for a local ticket or set `difficulty` when the Router accepts new work. Omitted difficulty uses `medium`. The ticket records its selected model on acceptance and applies it before the first Worker request. Existing tickets without a recorded tier continue to use their existing model selection and defaults.
 
 Health entries are grouped by responsibility:
 

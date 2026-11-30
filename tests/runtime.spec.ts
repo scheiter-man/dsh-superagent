@@ -47,6 +47,8 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+let profileTools: Set<string>
+let hostContext: Context
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string, body?: unknown, authorization = testAuthorization): Promise<{ status: number; body: unknown }> {
@@ -107,7 +109,7 @@ let restarts: ReturnType<typeof vi.fn<() => void>>
 async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
   await runtime.stop()
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
-  const ctx = new Context()
+  const ctx = hostContext = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, operatorTokenHash: testOperatorHash, ...machine }), restarts)
   return runtime
@@ -154,7 +156,8 @@ beforeEach(async () => {
     [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
     [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
   }
-  const ctx = new Context()
+  const ctx = hostContext = new Context()
+  profileTools = new Set()
   agents = new Map()
   tools = new Map()
   sections = new Map()
@@ -162,12 +165,13 @@ beforeEach(async () => {
   restricts = new Map()
   deliveries = vi.fn()
   controller = {
-    create: vi.fn(async ({ sessionId, agentPreset, workspaceId }) => {
+    create: vi.fn(async ({ sessionId, agentPreset, workspaceId, cwd }) => {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const hasInherited = (name: string) => inherited.includes(name) || profileTools.has(name)
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -175,11 +179,16 @@ beforeEach(async () => {
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          return (scope === preset || own) && hasInherited(name) || own && name === 'subagent' ? { name } : undefined
         },
         restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          if (rule.allow.some(name => !hasInherited(name))) throw new Error('Restriction names a non-inherited tool')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule])
+          hostContext.emit('tools/change')
+          return () => {
+            restricts.set(sessionId, (restricts.get(sessionId) ?? []).filter(current => current !== rule))
+            hostContext.emit('tools/change')
+          }
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -197,7 +206,9 @@ beforeEach(async () => {
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset, cwd: workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(),
+        model: { select: (data: unknown) => { modelEvents.push({ type: 'model/selection', data }) } },
+        session: { id: sessionId, header: { agentPreset, cwd: cwd ?? workspaceId }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -1564,6 +1575,39 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
 })
 
+it('admits read-only OpenViking tools when the bridge connects for an opted-in project', async () => {
+  await (await restart({ openVikingProjects: ['eyetrack'] })).ready
+  runtime.projects.save({ id: 'eyetrack', name: 'Eyetrack', repositoryRoot: '', worktreeRoot: '',
+    prepareMode: 'shell', prepare: '', desks: ['dev'], archived: false }, 0, false)
+  const router = (await runtime.sessions.ensureMaster('eyetrack')).id
+  const receipt = await api('POST', 'local/submit', { request_id: 'eyetrack-openviking', project_id: 'eyetrack',
+    desk: 'dev', title: 'Check OpenViking', text: 'Synthetic lookup', workspace_name: 'check-openviking' })
+  expect(receipt.status).toBe(200)
+  const ticket = (receipt.body as { ticket_id: string }).ticket_id
+  const worker = `worker-${ticket}`
+  await vi.waitFor(() => expect(restricts.get(worker)).toHaveLength(1))
+
+  const lookupTools = ['find', 'search', 'read', 'rule_search'].map(name => `mcp__openviking__${name}`)
+  const writeTool = 'mcp__openviking__write'
+  const unrelated = 'mcp__other__find'
+  for (const name of [...lookupTools, writeTool, unrelated]) profileTools.add(name)
+  hostContext.emit('tools/change')
+  for (const id of [router, worker]) {
+    expect(restricts.get(id)).toHaveLength(1)
+    expect(restricts.get(id)?.[0]).toMatchObject({ allow: expect.arrayContaining(lookupTools) })
+    expect(restricts.get(id)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([writeTool]) })
+    expect(restricts.get(id)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([unrelated]) })
+  }
+  expect(restricts.get(runtime.masterId)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([lookupTools[0]]) })
+  expect(guards.get(router)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeUndefined()
+  expect(guards.get(runtime.masterId)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeDefined()
+  profileTools.delete('mcp__openviking__rule_search')
+  hostContext.emit('tools/change')
+  expect(guards.get(router)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeDefined()
+  runtime.engine.stopTicket(ticket)
+  expect(guards.get(worker)!({ name: 'mcp__openviking__find', arguments: {} })).toMatch(/Ticket ended/)
+})
+
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
@@ -1907,6 +1951,78 @@ it('opens independent Routers, scopes local tickets and rejects cross-project re
   await expect(runTool(beta, 'orchestrator_read', { resource: `ticket/${id}`, offset: 0, limit: 20 })).rejects.toThrow('Unknown')
 })
 
+
+it('creates a Git Worker in its worktree without registering a new Workspace', async () => {
+  const repositoryRoot = join(directory, 'repository')
+  execFileSync('git', ['init', '-q', repositoryRoot])
+  execFileSync('git', ['-C', repositoryRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline'])
+  runtime.projects.save({ id: 'eyetrack', name: 'EyeTrack', repositoryRoot, worktreeRoot: join(directory, 'isolated'),
+    prepareMode: 'git', prepare: '', desks: ['infra'], archived: false }, 0, true)
+  const register = vi.spyOn(services.workspaceRegistry as { create: (cwd: string) => Promise<unknown> }, 'create')
+  const spawn = subprocess.spawn.getMockImplementation()!
+  subprocess.spawn.mockImplementation((spec: Parameters<typeof spawn>[0] & { cwd?: string }) => {
+    const git = spec.argv.indexOf('git')
+    const args = spec.argv.slice(git + 1)
+    if (git === -1 || !['-C', 'symbolic-ref', 'rev-parse'].includes(args[0]!)) return spawn(spec)
+    const text = execFileSync('git', args, { cwd: spec.cwd, encoding: 'utf8' })
+    const reader = (value: string) => ({ readFrom: () => ({ text: value, nextOffset: value.length, lossy: false }) })
+    return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: reader(text), stderr: reader('') } }
+  })
+  const receipt = await api('POST', 'local/submit', { request_id: 'workspace-grouping', desk: 'infra', title: 'Git worker',
+    text: 'Synthetic ticket', workspace_name: 'git-worker' })
+  expect(receipt.status).toBe(200)
+  const id = (receipt.body as { ticket_id: string }).ticket_id
+  const sessionId = `worker-${id}`
+  await vi.waitFor(() => expect(agents.get(sessionId)?.inbox.nextTurn).toHaveLength(1))
+  const cwd = runtime.store.tickets.get(id)!.execution!.directory
+  expect(cwd).toContain(`${directory}/isolated/git-worker-`)
+  expect(controller.create).toHaveBeenCalledWith({ sessionId, cwd, agentPreset: 'dsh-superagent-worker' })
+  expect(register).not.toHaveBeenCalledWith(cwd)
+  expect((await api('GET', 'sidebar')).body).toMatchObject({ sessions: { [sessionId]: { projectId: 'eyetrack', gitWorktree: true } } })
+})
+
+it('seeds each new Worker with its project tier before delivering the assignment', async () => {
+  const fallback = { provider: 'default-provider', model: 'default-worker' }
+  const router = { provider: 'default-provider', model: 'router' }
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: router }, executor: { ...settings.executor, model: fallback, maxWorkers: 8 } })
+  const project = (id: string) => ({ id, name: id, repositoryRoot: '', worktreeRoot: '', prepareMode: 'shell', prepare: '', desks: ['dev'], archived: false })
+  const workerModels = {
+    easy: { provider: 'proxy', model: 'flash' }, medium: { provider: 'proxy', model: 'standard' }, hard: { provider: 'proxy', model: 'advanced' },
+  }
+  expect((await api('PUT', 'projects/alpha', { project: project('alpha'), revision: 0 })).status).toBe(200)
+  expect((await api('PUT', 'projects/beta', { project: project('beta'), revision: 0 })).status).toBe(200)
+  const submit = async (project_id: string, name: string, difficulty?: string) => {
+    const request = { request_id: `tier-test-${name}`, project_id, desk: 'dev', title: name, text: 'Synthetic request', workspace_name: name, difficulty }
+    const reply = await api('POST', 'local/submit', request)
+    expect(reply.status).toBe(200)
+    await runtime.idle()
+    return { request, id: (reply.body as { ticket_id: string }).ticket_id }
+  }
+  const selection = async (sessionId: string) => {
+    const agent = agents.get(sessionId) as unknown as { session: { snapshotEvents(): { type: string; data: unknown }[] } }
+    return agent.session.snapshotEvents().filter(event => event.type === 'model/selection')
+  }
+  const older = await submit('alpha', 'older')
+  expect((await api('PUT', 'projects/alpha', { project: { ...project('alpha'), workerModels }, revision: 1 })).status).toBe(200)
+  expect((await api('PUT', 'projects/alpha', { project: project('alpha'), revision: 2 })).body).toMatchObject({ workerModels })
+  for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+    const { id, request } = await submit('alpha', `ticket-${difficulty}`, difficulty)
+    expect(runtime.store.tickets.get(id)?.execution?.model).toEqual({ difficulty, ...workerModels[difficulty] })
+    expect(await selection(`worker-${id}`)).toEqual([{ type: 'model/selection', data: workerModels[difficulty] }])
+    expect(agents.get(`worker-${id}`)?.inbox.nextTurn).toHaveLength(1)
+    expect((await api('POST', 'local/submit', { ...request, difficulty: undefined })).status).toBe(409)
+  }
+  const ungraded = await submit('alpha', 'ungraded')
+  expect(await selection(`worker-${ungraded.id}`)).toEqual([{ type: 'model/selection', data: workerModels.medium }])
+  const other = await submit('beta', 'other-project', 'hard')
+  expect(runtime.store.tickets.get(other.id)?.execution?.model).toBeUndefined()
+  expect(await selection(`worker-${other.id}`)).toEqual([{ type: 'model/selection', data: fallback }])
+  expect(await selection(`worker-${older.id}`)).toEqual([{ type: 'model/selection', data: fallback }])
+  const opened = await api('POST', 'projects/alpha/router')
+  expect(await selection((opened.body as { masterId: string }).masterId)).toEqual([{ type: 'model/selection', data: router }])
+  expect(controller.selectModel).not.toHaveBeenCalled()
+})
 
 it.each(['empty', 'history', 'inbox', 'running', 'missing'] as const)('anchors a project Router with %s legacy state', async state => {
   const id = 'alpha', repositoryRoot = join(directory, 'repository')

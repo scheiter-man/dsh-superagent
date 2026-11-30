@@ -38,3 +38,5 @@
 .sa-ws-mark { display:inline-flex; align-items:center; gap:2px; padding:0 2px; flex:none; font-size:10px; }
 .sa-ws-mark[data-kind="worktree"] { opacity:.8; }
 .sa-ws-collapsed[data-sidebar-list-area] { display:none; }
+.sa-workspace-workers, .sa-projected-worker[data-row-key] { display:none; }
+[data-row-key^="workspace:"][aria-expanded="true"] + .sa-workspace-workers { display:block; margin-left:19px; }
