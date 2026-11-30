@@ -1,12 +1,14 @@
 import { stat } from 'node:fs/promises'
 import { realpath } from 'node:fs/promises'
-import { LEGACY_PROJECT, projectMasterKey, type Projects } from './projects.ts'
+import { LEGACY_PROJECT, plannedRoot, projectMasterKey, type Projects } from './projects.ts'
+import { realpathSync } from 'node:fs'
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
@@ -156,12 +158,14 @@ export class Sessions {
     if ('error' in result && result.error.code === 'session/not-found') {
       const ticketId = role === 'worker' ? ticketOfSession(id) : undefined
       const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
-      // The frozen Git plan owns the execution cwd. The sidebar groups these sessions by ticket project.
-      const location = ticket?.execution?.plan?.mode === 'git'
-        ? { cwd }
-        : { workspaceId: (await ctx.workspaceRegistry.create(cwd)).id }
+      // A worker's files stay in its worktree (`cwd`), but the sidebar lists a session under the workspace it was
+      // created in. Registering the worktree adds one native Workspace per ticket, so a Git worker joins its project's
+      // repository workspace instead; the sidebar then groups it by the ticket's project.
+      const workspace = ticket?.execution?.plan?.mode === 'git' ? await this.repositoryWorkspace(cwd) : undefined
+      const location = workspace ? { cwd } : { workspaceId: (await ctx.workspaceRegistry.create(cwd)).id }
       await ctx.sessionController.create({ sessionId: id as SessionId, ...location,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      await workspace?.attachSession(id as SessionId)
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
@@ -181,6 +185,42 @@ export class Sessions {
   async holds(sessionId: string, requestId: string): Promise<boolean> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
+  }
+  /** The project's repository workspace for a Git worktree, created once and reused; `undefined` when no project owns it. */
+  private async repositoryWorkspace(cwd: string) {
+    const projects = this.host.projects
+    if (!projects) return undefined
+    const resolved = await realpath(cwd)
+    const project = projects.list().find(item => {
+      if (!item.repositoryRoot || item.archived) return false
+      const root = item.worktreeRoot || projects.worktreeRoot(item.id)
+      // A missing worktree root resolves through its existing ancestors, so compare the canonical paths.
+      const canonical = realpathSync(plannedRoot(root))
+      return resolved === canonical || resolved.startsWith(`${canonical}/`)
+    })
+    if (!project) return undefined
+    try {
+      const repository = await realpath(project.repositoryRoot)
+      if (!(await stat(repository)).isDirectory()) return undefined
+      return await this.ctx.workspaceRegistry.create(repository)
+    } catch { return undefined }
+  }
+  /**
+   * A worktree registered as its own workspace shows up as a separate native Workspace. Drop those registrations so
+   * their sessions fall back to the project's repository workspace; files and session logs stay where they are.
+   */
+  async releaseWorktreeWorkspaces(): Promise<void> {
+    const registry = this.ctx.workspaceRegistry as { list?: () => { id: WorkspaceId; path: string }[]; delete?: (id: WorkspaceId) => Promise<boolean> }
+    const projects = this.host.projects
+    if (!registry.list || !registry.delete || !projects) return
+    const roots = projects.list().flatMap(project => {
+      if (!project.repositoryRoot || project.archived) return []
+      return [realpathSync(plannedRoot(project.worktreeRoot || projects.worktreeRoot(project.id)))]
+    })
+    for (const workspace of registry.list()) {
+      const path = await realpath(workspace.path).catch(() => workspace.path)
+      if (roots.some(root => path === root || path.startsWith(`${root}/`))) await registry.delete(workspace.id)
+    }
   }
   private get legacyId() { return this.host.projects?.legacyId ?? LEGACY_PROJECT }
   get masterId(): string { return this.current }

@@ -1958,7 +1958,9 @@ it('creates a Git Worker in its worktree without registering a new Workspace', a
   execFileSync('git', ['-C', repositoryRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'baseline'])
   runtime.projects.save({ id: 'eyetrack', name: 'EyeTrack', repositoryRoot, worktreeRoot: join(directory, 'isolated'),
     prepareMode: 'git', prepare: '', desks: ['infra'], archived: false }, 0, true)
+  const attached: { id: string; cwd: string }[] = []
   const register = vi.spyOn(services.workspaceRegistry as { create: (cwd: string) => Promise<unknown> }, 'create')
+    .mockImplementation(async (registered: string) => ({ id: registered, path: registered, attachSession: async (sessionId: string) => { attached.push({ id: sessionId, cwd: registered }) } }))
   const spawn = subprocess.spawn.getMockImplementation()!
   subprocess.spawn.mockImplementation((spec: Parameters<typeof spawn>[0] & { cwd?: string }) => {
     const git = spec.argv.indexOf('git')
@@ -1978,6 +1980,7 @@ it('creates a Git Worker in its worktree without registering a new Workspace', a
   expect(cwd).toContain(`${directory}/isolated/git-worker-`)
   expect(controller.create).toHaveBeenCalledWith({ sessionId, cwd, agentPreset: 'dsh-superagent-worker' })
   expect(register).not.toHaveBeenCalledWith(cwd)
+  expect(attached).toEqual([{ id: sessionId, cwd: realpathSync(repositoryRoot) }])
   expect((await api('GET', 'sidebar')).body).toMatchObject({ sessions: { [sessionId]: { projectId: 'eyetrack', gitWorktree: true } } })
 })
 
