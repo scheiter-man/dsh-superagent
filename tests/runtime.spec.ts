@@ -47,6 +47,8 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+let profileTools: Set<string>
+let hostContext: Context
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string, body?: unknown, authorization = testAuthorization): Promise<{ status: number; body: unknown }> {
@@ -107,7 +109,7 @@ let restarts: ReturnType<typeof vi.fn<() => void>>
 async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
   await runtime.stop()
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
-  const ctx = new Context()
+  const ctx = hostContext = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, operatorTokenHash: testOperatorHash, ...machine }), restarts)
   return runtime
@@ -154,7 +156,8 @@ beforeEach(async () => {
     [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
     [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
   }
-  const ctx = new Context()
+  const ctx = hostContext = new Context()
+  profileTools = new Set()
   agents = new Map()
   tools = new Map()
   sections = new Map()
@@ -168,6 +171,7 @@ beforeEach(async () => {
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const hasInherited = (name: string) => inherited.includes(name) || profileTools.has(name)
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -175,11 +179,16 @@ beforeEach(async () => {
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          return (scope === preset || own) && hasInherited(name) || own && name === 'subagent' ? { name } : undefined
         },
         restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          if (rule.allow.some(name => !hasInherited(name))) throw new Error('Restriction names a non-inherited tool')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule])
+          hostContext.emit('tools/change')
+          return () => {
+            restricts.set(sessionId, (restricts.get(sessionId) ?? []).filter(current => current !== rule))
+            hostContext.emit('tools/change')
+          }
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -1564,6 +1573,39 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+})
+
+it('admits read-only OpenViking tools when the bridge connects for an opted-in project', async () => {
+  await (await restart({ openVikingProjects: ['eyetrack'] })).ready
+  runtime.projects.save({ id: 'eyetrack', name: 'Eyetrack', repositoryRoot: '', worktreeRoot: '',
+    prepareMode: 'shell', prepare: '', desks: ['dev'], archived: false }, 0, false)
+  const router = (await runtime.sessions.ensureMaster('eyetrack')).id
+  const receipt = await api('POST', 'local/submit', { request_id: 'eyetrack-openviking', project_id: 'eyetrack',
+    desk: 'dev', title: 'Check OpenViking', text: 'Synthetic lookup', workspace_name: 'check-openviking' })
+  expect(receipt.status).toBe(200)
+  const ticket = (receipt.body as { ticket_id: string }).ticket_id
+  const worker = `worker-${ticket}`
+  await vi.waitFor(() => expect(restricts.get(worker)).toHaveLength(1))
+
+  const lookupTools = ['find', 'search', 'read', 'rule_search'].map(name => `mcp__openviking__${name}`)
+  const writeTool = 'mcp__openviking__write'
+  const unrelated = 'mcp__other__find'
+  for (const name of [...lookupTools, writeTool, unrelated]) profileTools.add(name)
+  hostContext.emit('tools/change')
+  for (const id of [router, worker]) {
+    expect(restricts.get(id)).toHaveLength(1)
+    expect(restricts.get(id)?.[0]).toMatchObject({ allow: expect.arrayContaining(lookupTools) })
+    expect(restricts.get(id)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([writeTool]) })
+    expect(restricts.get(id)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([unrelated]) })
+  }
+  expect(restricts.get(runtime.masterId)?.[0]).not.toMatchObject({ allow: expect.arrayContaining([lookupTools[0]]) })
+  expect(guards.get(router)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeUndefined()
+  expect(guards.get(runtime.masterId)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeDefined()
+  profileTools.delete('mcp__openviking__rule_search')
+  hostContext.emit('tools/change')
+  expect(guards.get(router)!({ name: 'mcp__openviking__rule_search', arguments: {} })).toBeDefined()
+  runtime.engine.stopTicket(ticket)
+  expect(guards.get(worker)!({ name: 'mcp__openviking__find', arguments: {} })).toMatch(/Ticket ended/)
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {

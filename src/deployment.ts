@@ -15,6 +15,8 @@ const absolute = (description: string) => s.string().pattern(/^(?:\/|[a-zA-Z]:[\
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   operatorTokenHash: s.string().pattern(/^[a-f0-9]{64}$/).description('SHA-256 of the operator bearer token. Required for management writes and local submissions.'),
+  openVikingProjects: s.array(s.string().pattern(/^[a-z][a-z0-9-]{0,47}$/)).default(['eyetrack'])
+    .description('Project IDs whose Router and Executor Sessions may use OpenViking search, read and rule lookup.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -26,6 +28,7 @@ export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   stateDir: string
   operatorTokenHash?: string
+  openVikingProjects: readonly string[]
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -41,8 +44,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   if (!isAbsolute(config.stateDir) && !win32.isAbsolute(config.stateDir)) throw new Error('stateDir must be an absolute path')
-  const { stateDir, operatorTokenHash, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, ...(operatorTokenHash ? { operatorTokenHash } : {}), promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const { stateDir, operatorTokenHash, openVikingProjects, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
+  return { stateDir, ...(operatorTokenHash ? { operatorTokenHash } : {}), openVikingProjects, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({
