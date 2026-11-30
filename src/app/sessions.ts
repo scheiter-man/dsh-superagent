@@ -1,7 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { realpath } from 'node:fs/promises'
 import { LEGACY_PROJECT, plannedRoot, projectMasterKey, type Projects } from './projects.ts'
-import { realpathSync } from 'node:fs'
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for orchestrator and worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -193,9 +192,7 @@ export class Sessions {
     const resolved = await realpath(cwd)
     const project = projects.list().find(item => {
       if (!item.repositoryRoot || item.archived) return false
-      const root = item.worktreeRoot || projects.worktreeRoot(item.id)
-      // A missing worktree root resolves through its existing ancestors, so compare the canonical paths.
-      const canonical = realpathSync(plannedRoot(root))
+      const canonical = plannedRoot(projects.worktreeRoot(item.id))
       return resolved === canonical || resolved.startsWith(`${canonical}/`)
     })
     if (!project) return undefined
@@ -215,7 +212,8 @@ export class Sessions {
     if (!registry.list || !registry.delete || !projects) return
     const roots = projects.list().flatMap(project => {
       if (!project.repositoryRoot || project.archived) return []
-      return [realpathSync(plannedRoot(project.worktreeRoot || projects.worktreeRoot(project.id)))]
+      // A project may not have created its worktree root yet. Resolve only the existing ancestors in that case.
+      return [plannedRoot(projects.worktreeRoot(project.id))]
     })
     for (const workspace of registry.list()) {
       const path = await realpath(workspace.path).catch(() => workspace.path)
